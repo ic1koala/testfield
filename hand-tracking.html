@@ -628,9 +628,9 @@ let T = null, tRenderer, tScene, tCamera, tGroup, tSets = [];
 let use3D = false, tReady = false;
 let V = null, Y_UP = null; // 毎フレームの計算用ベクトル（init3D で用意）
 // 寸法はすべて「掌の幅 w（人差し指の付け根〜小指の付け根）」「手の長さ hl（手首〜中指の付け根）」に対する比率
-const FINGER_R = [0.150, 0.125, 0.130, 0.120, 0.105]; // 親指〜小指の付け根の外装半径（×w）
+const FINGER_R = [0.215, 0.170, 0.175, 0.160, 0.140]; // 親指〜小指の付け根の外装半径（×w）。実際の指より一回り太い装甲
 const JOINT_K = [1.0, 0.93, 0.86, 0.78];               // 付け根→指先へ細くなる比率
-const FA_TAPER = 0.78;                                 // 前腕: 手首側の太さ / 肘側の太さ
+const FA_TAPER = 0.80;                                 // 前腕: 手首側の太さ / 肘側の太さ
 function hideSet(set) {
   if (!set) return;
   set.parts.forEach(pt => pt.mesh.visible = false);
@@ -687,6 +687,10 @@ async function init3D() {
       add(new T.Mesh(plateGeo, gold), { kind: "trim" });
       add(new T.Mesh(plateGeo, red), { kind: "back" });
       add(new T.Mesh(plateGeo, red), { kind: "palm" });
+      // 見えない「手のひらの厚み」: 手の裏側にある部品（リパルサー等）が透けて見えないよう奥行きだけ書き込む
+      const occ = new T.Mesh(plateGeo, new T.MeshBasicMaterial({ colorWrite: false }));
+      occ.renderOrder = -1;
+      add(occ, { kind: "occ" });
       FINGERS.forEach((f, fi) => {
         for (let k = 0; k < 3; k++) add(new T.Mesh(sphereGeo, gold), { kind: "joint", i: f[k], f: fi, j: k });
         for (let k = 0; k < 3; k++) add(new T.Mesh(boneGeo[k], red), { kind: "bone", a: f[k], b: f[k + 1], f: fi, j: k });
@@ -742,20 +746,14 @@ function updateArmor3D(h, set, blastUntil) {
   const { lm, wlm } = h;
   const R = dispRect(), now = performance.now();
   const P = set.P;
-  // 1) 画面上の位置（px）を求め、ワールド座標（メートル）との比で奥行きをpxに換算する
-  for (let i = 0; i < 21; i++) { const q = toStage(lm[i], R); P[i].set(q.x, q.y, 0); }
-  let sS = 0, sW = 0;
-  if (wlm) for (const [a, b] of CONNECTIONS) {
-    sS += Math.hypot(P[a].x - P[b].x, P[a].y - P[b].y);
-    sW += Math.hypot(wlm[a].x - wlm[b].x, wlm[a].y - wlm[b].y);
+  // 1) 画面上の位置（px）。奥行きはカメラ基準のz（xとほぼ同じ尺度）をpxに換算する
+  for (let i = 0; i < 21; i++) {
+    const q = toStage(lm[i], R);
+    P[i].set(q.x, q.y, -((lm[i].z ?? 0) - (lm[0].z ?? 0)) * R.dw);
   }
-  const s0 = sW > 1e-4 ? sS / sW : Math.hypot(P[0].x - P[9].x, P[0].y - P[9].y) / 0.095;
-  set.s = set.s ? set.s + (s0 - set.s) * 0.25 : s0;
-  const s = set.s;
-  if (wlm) for (let i = 0; i < 21; i++) P[i].z = -(wlm[i].z - wlm[0].z) * s;
-  // 2) 手の実寸（向きが変わっても縮まない3D距離）
-  const hl0 = wlm ? dist3(wlm[0], wlm[9]) * s : P[0].distanceTo(P[9]);
-  const w0 = wlm ? dist3(wlm[5], wlm[17]) * s : P[5].distanceTo(P[17]);
+  // 2) 手の実寸（3D距離なので手を傾けても縮まない）。どちらかが斜めで縮んでも、掌幅≒手の長さ×0.85 の関係で補う
+  let hl0 = P[0].distanceTo(P[9]), w0 = P[5].distanceTo(P[17]);
+  hl0 = Math.max(hl0, w0 / 0.95); w0 = Math.max(w0, hl0 * 0.78);
   set.hl = set.hl ? set.hl + (hl0 - set.hl) * 0.3 : hl0;
   set.w = set.w ? set.w + (w0 - set.w) * 0.3 : w0;
   const hl = set.hl, w = set.w;
@@ -772,15 +770,18 @@ function updateArmor3D(h, set, blastUntil) {
   pm.copy(P[0]).lerp(mcp, 0.52);                 // 掌の中心
   pw.copy(P[0]).addScaledVector(u, hl * 0.06);   // 前腕パーツの手首側の端
   const rAt = (f, j) => FINGER_R[f] * w * JOINT_K[j];
-  const L = hl * 2.0, rxE = w * 0.525, rzE = w * 0.42;   // 前腕: 長さ・肘側の幅/厚み
+  const tipExt = (f, len) => f === 0 ? len * 0.35 : len * 0.08;
+  const L = hl * 2.0, rxE = w * 0.72, rzE = w * 0.58;   // 前腕: 長さ・肘側の幅/厚み
   const rxAt = t => rxE * (FA_TAPER + (1 - FA_TAPER) * t), rzAt = t => rzE * (FA_TAPER + (1 - FA_TAPER) * t);
   for (const pt of set.parts) {
     const tp = pt.tp, tq = pt.tq, ts = pt.ts;
     switch (pt.kind) {
       case "bone": {
         const A = P[pt.a], B = P[pt.b];
-        V.d.subVectors(B, A); const len = V.d.length() || 1; V.d.divideScalar(len);
-        tp.addVectors(A, B).multiplyScalar(0.5);
+        V.d.subVectors(B, A); let len = V.d.length() || 1; V.d.divideScalar(len);
+        // 指先の骨は指先の外まで覆う（親指は特に先端まで長めに）
+        if (pt.j === 2) len += tipExt(pt.f, len);
+        tp.copy(A).addScaledVector(V.d, len / 2);
         tq.setFromUnitVectors(Y_UP, V.d);
         const r = rAt(pt.f, pt.j); ts.set(r, len, r);
         break;
@@ -788,13 +789,14 @@ function updateArmor3D(h, set, blastUntil) {
       case "joint": { const r = rAt(pt.f, pt.j) * 1.12; tp.copy(P[pt.i]); tq.identity(); ts.set(r, r, r); break; }
       case "tip": {
         const r = rAt(pt.f, 3);
-        V.d.subVectors(P[pt.i], P[pt.i - 1]).normalize();
-        tp.copy(P[pt.i]).addScaledVector(V.d, -r * 0.45); tq.identity(); ts.set(r, r, r);
+        V.d.subVectors(P[pt.i], P[pt.i - 1]); const len = V.d.length() || 1; V.d.divideScalar(len);
+        tp.copy(P[pt.i]).addScaledVector(V.d, tipExt(pt.f, len)); tq.identity(); ts.set(r, r, r);
         break;
       }
-      case "back": setBasis(tq, x, u); tp.copy(pm).addScaledVector(dn, w * 0.23); ts.set(w * 1.0, hl * 0.86, w * 0.12); break;
-      case "trim": setBasis(tq, x, u); tp.copy(pm).addScaledVector(dn, w * 0.20); ts.set(w * 1.07, hl * 0.93, w * 0.10); break;
-      case "palm": setBasis(tq, x, u); tp.copy(pm).addScaledVector(pn, w * 0.23); ts.set(w * 0.94, hl * 0.84, w * 0.12); break;
+      case "back": setBasis(tq, x, u); tp.copy(pm).addScaledVector(dn, w * 0.26); ts.set(w * 1.04, hl * 0.95, w * 0.16); break;
+      case "trim": setBasis(tq, x, u); tp.copy(pm).addScaledVector(dn, w * 0.22); ts.set(w * 1.10, hl * 1.02, w * 0.13); break;
+      case "palm": setBasis(tq, x, u); tp.copy(pm).addScaledVector(pn, w * 0.26); ts.set(w * 0.98, hl * 0.92, w * 0.16); break;
+      case "occ": setBasis(tq, x, u); tp.copy(pm); ts.set(w * 1.0, hl * 0.95, w * 0.40); break;
       case "forearm": setBasis(tq, x, yf); tp.copy(pw).addScaledVector(yf, L / 2); ts.set(rxE, L, rzE); break;
       case "ring": {
         setBasis(tq, x, yf); tp.copy(pw).addScaledVector(yf, L * pt.t);
@@ -824,15 +826,15 @@ function updateArmor3D(h, set, blastUntil) {
   set.repulsor.visible = set.ring.visible = armorMode === "on" || assembling;
   if (set.repulsor.visible) {
     const pulse = 1 + Math.sin(now / 180) * 0.10;
-    const rc = V.rc.copy(pm).addScaledVector(pn, w * 0.30);
+    const rc = V.rc.copy(pm).addScaledVector(pn, w * 0.35);
     const blasting = now < blastUntil;
-    const rr = blasting ? hl * 0.34 : hl * 0.17 * pulse;
+    const rr = blasting ? hl * 0.38 : hl * 0.20 * pulse;
     set.repulsor.position.copy(rc);
     set.repulsor.quaternion.setFromUnitVectors(Y_UP, pn);
     set.repulsor.scale.set(rr, hl * (blasting ? 0.07 : 0.05), rr);
     set.ring.position.copy(rc);
     set.ring.quaternion.copy(set.repulsor.quaternion);
-    set.ring.scale.setScalar(hl * 0.24 * pulse);
+    set.ring.scale.setScalar(hl * 0.28 * pulse);
     set.light.position.copy(rc).addScaledVector(pn, 160);
     set.light.intensity = blasting ? 9 : armorMode === "on" ? 2.4 : 0.7;
     set.beam.visible = blasting;
