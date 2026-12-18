@@ -133,6 +133,7 @@ async function startCamera() {
   const m = facing === "user" ? "scaleX(-1)" : "none";
   video.style.transform = canvas.style.transform = drawCv.style.transform = m;
   const tc = $("three"); if (tc) tc.style.transform = m;
+  slots.forEach((_, i) => resetSlot(i));
   bg.style.transform = facing === "user" ? "scaleX(-1) scale(1.15)" : "scale(1.15)";
 }
 
@@ -162,7 +163,97 @@ function classify(lm) {
   else if (f.index && f.middle && !f.ring && !f.pinky) name = "✌ ピース";
   else if (f.index && !f.middle && !f.ring && !f.pinky) name = "☝ 人差し指";
   else name = `${n}本指`;
-  return { name, count: n, pinching: pinch < 0.25 };
+  return { name, count: n, pinching: pinch < 0.25, pinchRatio: pinch };
+}
+
+// --- 手の安定追跡（手の識別を固定 / 座標のブレ除去 / ジェスチャーの確定） ---
+// One Euro Filter: 止まっている時は強くブレを消し、速く動く時は遅れずについてくる
+const alphaOf = (cutoff, dt) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
+class PointFilter {
+  constructor(n, minCutoff, beta) {
+    this.n = n; this.mc = minCutoff; this.beta = beta;
+    this.x = new Float32Array(n); this.dx = new Float32Array(n); this.t = 0; this.ready = false;
+  }
+  reset() { this.ready = false; }
+  apply(src, t) {
+    if (!this.ready) { this.x.set(src); this.dx.fill(0); this.t = t; this.ready = true; return this.x; }
+    const dt = Math.max(0.001, Math.min(0.2, (t - this.t) / 1000)); this.t = t;
+    const ad = alphaOf(1.0, dt);
+    for (let i = 0; i < this.n; i++) {
+      this.dx[i] += ad * ((src[i] - this.x[i]) / dt - this.dx[i]);
+      this.x[i] += alphaOf(this.mc + this.beta * Math.abs(this.dx[i]), dt) * (src[i] - this.x[i]);
+    }
+    return this.x;
+  }
+}
+const MAX_HANDS = 2, HOLD_MS = 280, DEBOUNCE_FRAMES = 3;
+const mkPts = () => Array.from({ length: 21 }, () => ({ x: 0, y: 0, z: 0 }));
+const slots = [0, 1].map(() => ({
+  active: false, seen: false, lastSeen: 0, hasW: false,
+  lm: mkPts(), wlm: mkPts(), buf1: new Float32Array(63), buf2: new Float32Array(63),
+  f1: new PointFilter(63, 1.2, 12), f2: new PointFilter(63, 0.8, 12),
+  g: null, cand: "", candN: 0, pinching: false, rScore: 0
+}));
+function packPts(src, buf) { for (let i = 0; i < 21; i++) { buf[i*3] = src[i].x; buf[i*3+1] = src[i].y; buf[i*3+2] = src[i].z; } }
+function unpackPts(buf, dst) { for (let i = 0; i < 21; i++) { dst[i].x = buf[i*3]; dst[i].y = buf[i*3+1]; dst[i].z = buf[i*3+2]; } }
+function resetSlot(i) {
+  const s = slots[i];
+  s.active = s.seen = s.hasW = s.pinching = false;
+  s.g = null; s.cand = ""; s.candN = 0; s.rScore = 0;
+  s.f1.reset(); s.f2.reset();
+  rep[i] = { since: 0, armed: false, releaseT: 0, blastUntil: 0 };
+  webCool[i] = 0; lastPt[i] = null;
+  if (tSets[i]) hideSet(tSets[i]);
+}
+// 検出された手を、前フレームの手位置に近い順で「左/右スロット」に割り当てる（並び順が入れ替わっても状態が混ざらない）
+function updateSlots(res, now) {
+  const dets = res.landmarks.map((lm, i) => ({
+    lm, wlm: res.worldLandmarks?.[i] ?? null, cat: res.handednesses?.[i]?.[0] ?? null, used: false
+  }));
+  const assigned = [null, null];
+  const pairs = [];
+  slots.forEach((s, si) => {
+    if (!s.active) return;
+    dets.forEach((dd, di) => pairs.push({ si, di, dist: Math.hypot(dd.lm[0].x - s.lm[0].x, dd.lm[0].y - s.lm[0].y) }));
+  });
+  pairs.sort((a, b) => a.dist - b.dist);
+  for (const p of pairs) {
+    if (assigned[p.si] || dets[p.di].used || p.dist > 0.45) continue;
+    assigned[p.si] = dets[p.di]; dets[p.di].used = true;
+  }
+  for (const dd of dets) {
+    if (dd.used) continue;
+    let si = slots.findIndex((s, i) => !s.active && !assigned[i]);
+    if (si < 0) { // 空きが無ければ、今回検出されなかった方のうち古い方を入れ替える
+      const cand = [0, 1].filter(i => !assigned[i]).sort((a, b) => slots[a].lastSeen - slots[b].lastSeen);
+      if (!cand.length) continue;
+      si = cand[0]; resetSlot(si);
+    }
+    assigned[si] = dd; dd.used = true;
+  }
+  slots.forEach((s, si) => {
+    const dd = assigned[si];
+    if (!dd) {
+      s.seen = false;
+      if (s.active && now - s.lastSeen > HOLD_MS) resetSlot(si); // 一瞬の見失いは状態を保持、長く消えたらリセット
+      return;
+    }
+    const fresh = !s.active;
+    s.active = true; s.seen = true; s.lastSeen = now;
+    packPts(dd.lm, s.buf1); unpackPts(s.f1.apply(s.buf1, now), s.lm);
+    if (dd.wlm) { packPts(dd.wlm, s.buf2); unpackPts(s.f2.apply(s.buf2, now), s.wlm); s.hasW = true; }
+    // 左右ラベルは数フレームの投票で安定させる（"Left" を +1）。アーマーの掌/甲の向き判定に使う
+    const sign = dd.cat?.categoryName === "Left" ? 1 : -1, sc = dd.cat?.score ?? 1;
+    s.rScore = fresh ? sign : s.rScore * 0.92 + sign * sc * 0.08;
+    // ジェスチャーは平滑化前の座標で判定し、同じ判定が数フレーム続いてから切り替える（ちらつき防止）
+    const raw = classify(dd.lm);
+    s.pinching = s.pinching ? raw.pinchRatio < 0.34 : raw.pinchRatio < 0.25;
+    if (!s.g || raw.name === s.g.name) { s.g = raw; s.cand = ""; s.candN = 0; }
+    else {
+      if (raw.name === s.cand) s.candN++; else { s.cand = raw.name; s.candN = 1; }
+      if (s.candN >= DEBOUNCE_FRAMES) { s.g = raw; s.cand = ""; s.candN = 0; }
+    }
+  });
 }
 
 // --- 手を振って全消去（お絵描きモード時、パーで左右に3回振る） ---
@@ -258,10 +349,9 @@ let bothOpenSince = 0;
 const MAGIC_HOLD = 5000, MAGIC_RAMP = 1600;
 let webs = [];
 let webCool = [0, 0];
-function trackWeb(lm, idx) {
+function trackWeb(g, lm, idx) {
   const now = performance.now();
-  const f = fingerStates(lm);
-  const isWeb = f.index && f.pinky && !f.middle && !f.ring;
+  const isWeb = g.name.includes("ウェブ");
   if (isWeb && now > webCool[idx] && now >= rep[idx].blastUntil) {
     let dx = lm[8].x - lm[5].x, dy = lm[8].y - lm[5].y;
     const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
@@ -415,9 +505,11 @@ let armorParts = [], armorT0 = 0;
 let gp = { last: "", cycles: 0, lastT: 0, cool: 0 };
 const FINGERS = [[1,2,3,4],[5,6,7,8],[9,10,11,12],[13,14,15,16],[17,18,19,20]];
 function palmCenter(lm) {
-  const ids = [0,5,9,13,17]; let x=0, y=0;
+  // 手首(0)と指の付け根4点の平均の間（52%）= 掌の実際の中心
+  const ids = [5,9,13,17]; let x=0, y=0;
   ids.forEach(i => { x += lm[i].x; y += lm[i].y; });
-  return { x: x/ids.length, y: y/ids.length };
+  x /= ids.length; y /= ids.length;
+  return { x: lm[0].x + (x - lm[0].x) * 0.52, y: lm[0].y + (y - lm[0].y) * 0.52 };
 }
 function trackGuupa(count) {
   const now = performance.now();
@@ -531,60 +623,85 @@ function drawArmor(lm, isPrimary = true) {
   ctx.restore();
 }
 
-// --- 3Dアーマー (Three.js / 金属質感のパーツ、両手対応で2セット) ---
+// --- 3Dアーマー (Three.js / 手の実寸と3Dの向きにフィットする金属パーツ、両手対応で2セット) ---
 let T = null, tRenderer, tScene, tCamera, tGroup, tSets = [];
 let use3D = false, tReady = false;
+let V = null, Y_UP = null; // 毎フレームの計算用ベクトル（init3D で用意）
+// 寸法はすべて「掌の幅 w（人差し指の付け根〜小指の付け根）」「手の長さ hl（手首〜中指の付け根）」に対する比率
+const FINGER_R = [0.150, 0.125, 0.130, 0.120, 0.105]; // 親指〜小指の付け根の外装半径（×w）
+const JOINT_K = [1.0, 0.93, 0.86, 0.78];               // 付け根→指先へ細くなる比率
+const FA_TAPER = 0.78;                                 // 前腕: 手首側の太さ / 肘側の太さ
 function hideSet(set) {
   if (!set) return;
   set.parts.forEach(pt => pt.mesh.visible = false);
   set.repulsor.visible = set.ring.visible = set.beam.visible = false;
-  set.forearm.visible = set.forearmRing.visible = set.forearmPanel.visible = false;
   set.light.intensity = 0;
+  set.s = set.hl = set.w = 0;
 }
 async function init3D() {
   try {
     T = await import("three");
     const { RoomEnvironment } = await import("three/addons/environments/RoomEnvironment.js");
+    const { RoundedBoxGeometry } = await import("three/addons/geometries/RoundedBoxGeometry.js");
     tRenderer = new T.WebGLRenderer({ canvas: $("three"), alpha: true, antialias: true });
     tRenderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    tRenderer.toneMapping = T.ACESFilmicToneMapping;
     tScene = new T.Scene();
     const pmrem = new T.PMREMGenerator(tRenderer);
     tScene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    tCamera = new T.OrthographicCamera(-1, 1, 1, -1, -2000, 2000);
-    tCamera.position.z = 600;
-    const key = new T.DirectionalLight(0xffffff, 1.4); key.position.set(200, 300, 500); tScene.add(key);
+    tCamera = new T.OrthographicCamera(-1, 1, 1, -1, -3000, 3000);
+    tCamera.position.z = 1000;
+    const key = new T.DirectionalLight(0xffffff, 1.6); key.position.set(200, 300, 500); tScene.add(key);
+    const rim = new T.DirectionalLight(0xffe2c0, 0.8); rim.position.set(-400, -100, -300); tScene.add(rim);
     tGroup = new T.Group(); tScene.add(tGroup);
-    const red = new T.MeshPhysicalMaterial({ color: 0xb01e28, metalness: 0.9, roughness: 0.22, clearcoat: 1.0, clearcoatRoughness: 0.18 });
-    const gold = new T.MeshPhysicalMaterial({ color: 0xd9a441, metalness: 1.0, roughness: 0.24, clearcoat: 0.6, clearcoatRoughness: 0.2 });
-    const { RoundedBoxGeometry } = await import("three/addons/geometries/RoundedBoxGeometry.js");
-    const geo = new RoundedBoxGeometry(1, 1, 1, 3, 0.16);
-    const defs = [];
-    FINGERS.forEach(f => { for (let k = 0; k < f.length - 1; k++) defs.push({ a: f[k], b: f[k+1] }); });
-    defs.push({ palm: true });
+    V = Object.fromEntries(["u","x","n","pn","dn","yf","pm","mcp","pw","a","d","z","rc"].map(k => [k, new T.Vector3()]));
+    V.m = new T.Matrix4();
+    Y_UP = new T.Vector3(0, 1, 0);
+    const red = new T.MeshPhysicalMaterial({ color: 0x9e1520, metalness: 0.85, roughness: 0.26, clearcoat: 1.0, clearcoatRoughness: 0.12 });
+    const gold = new T.MeshPhysicalMaterial({ color: 0xd9a441, metalness: 1.0, roughness: 0.22, clearcoat: 0.6, clearcoatRoughness: 0.2 });
+    const dark = new T.MeshStandardMaterial({ color: 0x2a2a30, metalness: 0.8, roughness: 0.45 });
+    const glow = new T.MeshStandardMaterial({ color: 0xbfe9ff, emissive: 0x7dd3fc, emissiveIntensity: 2.0, metalness: 0.1, roughness: 0.3 });
+    // 共有ジオメトリ
+    const boneGeo = [0, 1, 2].map(k => new T.CylinderGeometry(JOINT_K[k + 1] / JOINT_K[k], 1, 1, 22, 1));
+    const sphereGeo = new T.SphereGeometry(1, 22, 16);
+    const plateGeo = new RoundedBoxGeometry(1, 1, 1, 4, 0.18);
+    const forearmGeo = new T.CylinderGeometry(1, FA_TAPER, 1, 48, 1);
+    const ringGeo = new T.TorusGeometry(1, 0.07, 12, 56).rotateX(Math.PI / 2);   // 軸をY方向に
+    const panelGeo = new RoundedBoxGeometry(1, 1, 1, 3, 0.2);
+    const stripGeo = new T.BoxGeometry(1, 1, 1);
     function createSet() {
-      const parts = defs.map((df, i) => {
-        const mesh = new T.Mesh(geo, i % 3 === 2 ? gold : red);
-        mesh.visible = false;
+      const parts = [];
+      const add = (mesh, info) => {
+        mesh.visible = false; tGroup.add(mesh);
         const ang = Math.random() * Math.PI * 2, R = 900 + Math.random() * 500;
-        tGroup.add(mesh);
-        return { ...df, mesh, delay: i * 55, sx: Math.cos(ang) * R, sy: Math.sin(ang) * R, sz: 250 + Math.random() * 350, rx: Math.random() * 6, ry: Math.random() * 6 };
+        parts.push({ mesh, ...info, delay: parts.length * 14,
+          sp: new T.Vector3(Math.cos(ang) * R, Math.sin(ang) * R, 250 + Math.random() * 350),
+          sq: new T.Quaternion().setFromEuler(new T.Euler(Math.random() * 6, Math.random() * 6, Math.random() * 6)),
+          tp: new T.Vector3(), tq: new T.Quaternion(), ts: new T.Vector3(1, 1, 1) });
+      };
+      // 前腕 → 手の甲/掌 → 指 の順に飛んでくる
+      add(new T.Mesh(forearmGeo, red), { kind: "forearm" });
+      [[0.03, 1.10, gold], [0.45, 1.04, dark], [0.96, 1.06, gold]].forEach(([t, k, mat]) => add(new T.Mesh(ringGeo, mat), { kind: "ring", t, k }));
+      add(new T.Mesh(panelGeo, gold), { kind: "fpanel" });
+      add(new T.Mesh(stripGeo, glow), { kind: "fstrip" });
+      add(new T.Mesh(plateGeo, gold), { kind: "trim" });
+      add(new T.Mesh(plateGeo, red), { kind: "back" });
+      add(new T.Mesh(plateGeo, red), { kind: "palm" });
+      FINGERS.forEach((f, fi) => {
+        for (let k = 0; k < 3; k++) add(new T.Mesh(sphereGeo, gold), { kind: "joint", i: f[k], f: fi, j: k });
+        for (let k = 0; k < 3; k++) add(new T.Mesh(boneGeo[k], red), { kind: "bone", a: f[k], b: f[k + 1], f: fi, j: k });
+        add(new T.Mesh(sphereGeo, red), { kind: "tip", i: f[3], f: fi });
       });
       const repulsor = new T.Mesh(new T.CylinderGeometry(1, 1, 1, 40),
         new T.MeshStandardMaterial({ color: 0xbfe9ff, emissive: 0x9fd8ff, emissiveIntensity: 2.2, metalness: 0.1, roughness: 0.2 }));
-      repulsor.rotation.x = Math.PI / 2; repulsor.visible = false; tGroup.add(repulsor);
-      const ring = new T.Mesh(new T.TorusGeometry(1, 0.10, 14, 44), gold);
+      repulsor.visible = false; tGroup.add(repulsor);
+      const ring = new T.Mesh(new T.TorusGeometry(1, 0.10, 14, 44).rotateX(Math.PI / 2), gold);
       ring.visible = false; tGroup.add(ring);
-      const forearm = new T.Mesh(new T.CylinderGeometry(0.86, 1.08, 1, 28), red);
-      forearm.visible = false; tGroup.add(forearm);
-      const forearmRing = new T.Mesh(new T.CylinderGeometry(1.10, 1.10, 0.16, 28), gold);
-      forearmRing.visible = false; tGroup.add(forearmRing);
-      const forearmPanel = new T.Mesh(new RoundedBoxGeometry(0.9, 1, 0.28, 3, 0.1), gold);
-      forearmPanel.visible = false; tGroup.add(forearmPanel);
       const beam = new T.Mesh(new T.CylinderGeometry(0.35, 1.5, 1, 32, 1, true),
         new T.MeshBasicMaterial({ color: 0x9fdcff, transparent: true, opacity: 0, blending: T.AdditiveBlending, side: T.DoubleSide, depthWrite: false }));
-      beam.rotation.x = Math.PI / 2; beam.visible = false; tGroup.add(beam);
+      beam.visible = false; tGroup.add(beam);
       const light = new T.PointLight(0x66ccff, 0, 1200); tScene.add(light);
-      return { parts, repulsor, ring, forearm, forearmRing, forearmPanel, beam, light };
+      return { parts, repulsor, ring, beam, light, P: Array.from({ length: 21 }, () => new T.Vector3()), s: 0, hl: 0, w: 0 };
     }
     tSets = [createSet(), createSet()];
     resize3D();
@@ -607,94 +724,123 @@ addEventListener("resize", () => {
   clearTimeout(orientTimer);
   orientTimer = setTimeout(() => { if (running && (innerWidth > innerHeight) !== camLand) startCamera().catch(()=>{}); }, 500);
 });
+// 映像が画面にどう収まっているか（縦画面=contain / 横画面=cover。CSSと同じ計算にして3Dのズレを防ぐ）
 function dispRect() {
   const st = $("stage"), sw = st.clientWidth, sh = st.clientHeight;
   const vw = video.videoWidth || 960, vh = video.videoHeight || 1280;
-  const sc = Math.min(sw / vw, sh / vh);
+  const cover = matchMedia("(orientation: landscape)").matches;
+  const sc = cover ? Math.max(sw / vw, sh / vh) : Math.min(sw / vw, sh / vh);
   return { dw: vw * sc, dh: vh * sc, ox: (sw - vw * sc) / 2, oy: (sh - vh * sc) / 2, sw, sh };
 }
-function toStage(lmPt, wz, R) {
-  return { x: R.ox + lmPt.x * R.dw - R.sw / 2, y: -(R.oy + lmPt.y * R.dh - R.sh / 2), z: wz ? -wz * R.dw : 0 };
+function toStage(p, R) {
+  return { x: R.ox + p.x * R.dw - R.sw / 2, y: -(R.oy + p.y * R.dh - R.sh / 2) };
 }
-function target3D(df, lm, wlm, R) {
-  if (df.palm) {
-    const c = palmCenter(lm);
-    const wz = wlm ? [0,5,9,13,17].reduce((a, i) => a + wlm[i].z, 0) / 5 : null;
-    const pp = toStage(c, wz, R);
-    const a5 = toStage(lm[5], null, R), a17 = toStage(lm[17], null, R);
-    return { ...pp, ang: Math.atan2(a17.y - a5.y, a17.x - a5.x), len: 1, dz: 0 };
-  }
-  const A = toStage(lm[df.a], wlm?.[df.a]?.z, R), B = toStage(lm[df.b], wlm?.[df.b]?.z, R);
-  return { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2, z: (A.z + B.z) / 2, ang: Math.atan2(B.y - A.y, B.x - A.x), len: Math.hypot(B.x - A.x, B.y - A.y), dz: B.z - A.z };
-}
+const dist3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+function setBasis(q, X, Y) { V.z.crossVectors(X, Y); V.m.makeBasis(X, Y, V.z); q.setFromRotationMatrix(V.m); }
 // 戻り値: この手の装着/解除アニメが完了したか。描画とモード遷移は呼び出し側がまとめて行う
-function updateArmor3D(lm, wlm, set, blastUntil) {
-  const R = dispRect();
-  const size = d(lm[0], lm[9]) * R.dw;
-  const now = performance.now();
+function updateArmor3D(h, set, blastUntil) {
+  const { lm, wlm } = h;
+  const R = dispRect(), now = performance.now();
+  const P = set.P;
+  // 1) 画面上の位置（px）を求め、ワールド座標（メートル）との比で奥行きをpxに換算する
+  for (let i = 0; i < 21; i++) { const q = toStage(lm[i], R); P[i].set(q.x, q.y, 0); }
+  let sS = 0, sW = 0;
+  if (wlm) for (const [a, b] of CONNECTIONS) {
+    sS += Math.hypot(P[a].x - P[b].x, P[a].y - P[b].y);
+    sW += Math.hypot(wlm[a].x - wlm[b].x, wlm[a].y - wlm[b].y);
+  }
+  const s0 = sW > 1e-4 ? sS / sW : Math.hypot(P[0].x - P[9].x, P[0].y - P[9].y) / 0.095;
+  set.s = set.s ? set.s + (s0 - set.s) * 0.25 : s0;
+  const s = set.s;
+  if (wlm) for (let i = 0; i < 21; i++) P[i].z = -(wlm[i].z - wlm[0].z) * s;
+  // 2) 手の実寸（向きが変わっても縮まない3D距離）
+  const hl0 = wlm ? dist3(wlm[0], wlm[9]) * s : P[0].distanceTo(P[9]);
+  const w0 = wlm ? dist3(wlm[5], wlm[17]) * s : P[5].distanceTo(P[17]);
+  set.hl = set.hl ? set.hl + (hl0 - set.hl) * 0.3 : hl0;
+  set.w = set.w ? set.w + (w0 - set.w) * 0.3 : w0;
+  const hl = set.hl, w = set.w;
+  // 3) 手の向き: u=指の方向, x=小指→人差し指, n=x×u, pn=掌の外向き, dn=手の甲の外向き, yf=前腕(肘)方向
+  const { u, x, n, pn, dn, yf, pm, mcp, pw } = V;
+  u.subVectors(P[9], P[0]).normalize();
+  V.a.subVectors(P[5], P[17]);
+  x.copy(V.a).addScaledVector(u, -V.a.dot(u)).normalize();
+  n.crossVectors(x, u);
+  pn.copy(n).multiplyScalar(h.physRight ? 1 : -1);
+  dn.copy(pn).negate();
+  yf.copy(u).negate();
+  mcp.set(0, 0, 0).add(P[5]).add(P[9]).add(P[13]).add(P[17]).multiplyScalar(0.25);
+  pm.copy(P[0]).lerp(mcp, 0.52);                 // 掌の中心
+  pw.copy(P[0]).addScaledVector(u, hl * 0.06);   // 前腕パーツの手首側の端
+  const rAt = (f, j) => FINGER_R[f] * w * JOINT_K[j];
+  const L = hl * 2.0, rxE = w * 0.525, rzE = w * 0.42;   // 前腕: 長さ・肘側の幅/厚み
+  const rxAt = t => rxE * (FA_TAPER + (1 - FA_TAPER) * t), rzAt = t => rzE * (FA_TAPER + (1 - FA_TAPER) * t);
+  for (const pt of set.parts) {
+    const tp = pt.tp, tq = pt.tq, ts = pt.ts;
+    switch (pt.kind) {
+      case "bone": {
+        const A = P[pt.a], B = P[pt.b];
+        V.d.subVectors(B, A); const len = V.d.length() || 1; V.d.divideScalar(len);
+        tp.addVectors(A, B).multiplyScalar(0.5);
+        tq.setFromUnitVectors(Y_UP, V.d);
+        const r = rAt(pt.f, pt.j); ts.set(r, len, r);
+        break;
+      }
+      case "joint": { const r = rAt(pt.f, pt.j) * 1.12; tp.copy(P[pt.i]); tq.identity(); ts.set(r, r, r); break; }
+      case "tip": {
+        const r = rAt(pt.f, 3);
+        V.d.subVectors(P[pt.i], P[pt.i - 1]).normalize();
+        tp.copy(P[pt.i]).addScaledVector(V.d, -r * 0.45); tq.identity(); ts.set(r, r, r);
+        break;
+      }
+      case "back": setBasis(tq, x, u); tp.copy(pm).addScaledVector(dn, w * 0.23); ts.set(w * 1.0, hl * 0.86, w * 0.12); break;
+      case "trim": setBasis(tq, x, u); tp.copy(pm).addScaledVector(dn, w * 0.20); ts.set(w * 1.07, hl * 0.93, w * 0.10); break;
+      case "palm": setBasis(tq, x, u); tp.copy(pm).addScaledVector(pn, w * 0.23); ts.set(w * 0.94, hl * 0.84, w * 0.12); break;
+      case "forearm": setBasis(tq, x, yf); tp.copy(pw).addScaledVector(yf, L / 2); ts.set(rxE, L, rzE); break;
+      case "ring": {
+        setBasis(tq, x, yf); tp.copy(pw).addScaledVector(yf, L * pt.t);
+        const rx = rxAt(pt.t), rz = rzAt(pt.t); ts.set(rx * pt.k, rx * 0.9, rz * pt.k);
+        break;
+      }
+      case "fpanel": setBasis(tq, x, yf); tp.copy(pw).addScaledVector(yf, L * 0.5).addScaledVector(dn, rzAt(0.5) + w * 0.01); ts.set(rxAt(0.5) * 1.0, L * 0.66, w * 0.07); break;
+      case "fstrip": setBasis(tq, x, yf); tp.copy(pw).addScaledVector(yf, L * 0.5).addScaledVector(dn, rzAt(0.5) + w * 0.05); ts.set(rxAt(0.5) * 0.16, L * 0.5, w * 0.02); break;
+    }
+  }
+  // 4) 装着/解除アニメ（飛んできたパーツが手の実際の位置・向きに収まる）
   const assembling = armorMode === "assembling", releasing = armorMode === "releasing";
   let done = true;
-  set.parts.forEach(pt => {
-    const tg = target3D(pt, lm, wlm, R);
-    pt.mesh.visible = true;
+  for (const pt of set.parts) {
+    const m = pt.mesh; m.visible = true;
     if (assembling || releasing) {
       let t = (now - armorT0 - pt.delay) / 650;
       if (t < 1) done = false;
       t = Math.max(0, Math.min(1, t));
       const e = 1 - Math.pow(1 - t, 3);
-      const start = { x: pt.sx, y: pt.sy, z: pt.sz };
-      const from = assembling ? start : tg, to = assembling ? tg : start;
-      pt.mesh.position.set(from.x + (to.x - from.x) * e, from.y + (to.y - from.y) * e, from.z + (to.z - from.z) * e);
-      pt.mesh.rotation.set(pt.rx * (1 - e), pt.ry * (1 - e), tg.ang * e);
-    } else {
-      pt.mesh.position.set(tg.x, tg.y, tg.z);
-      pt.mesh.rotation.set(0, Math.atan2(tg.dz || 0, tg.len || 1) * 0.8, tg.ang);
-    }
-    if (pt.palm) pt.mesh.scale.set(size * 0.62, size * 0.52, size * 0.16);
-    else pt.mesh.scale.set(Math.max(tg.len * 1.04, 6), size * 0.17, size * 0.13);
-  });
-  // 前腕: 手首(0)から中指付け根(9)の逆方向へ伸ばす
-  {
-    const wrist = toStage(lm[0], wlm?.[0]?.z, R), mid = toStage(lm[9], wlm?.[9]?.z, R);
-    let vx = wrist.x - mid.x, vy = wrist.y - mid.y;
-    const vl = Math.hypot(vx, vy) || 1; vx /= vl; vy /= vl;
-    const L = size * 1.9;
-    const cx = wrist.x + vx * L * 0.48, cy = wrist.y + vy * L * 0.48, cz = wrist.z;
-    const angZ = Math.atan2(vy, vx) - Math.PI / 2;
-    const showF = armorMode === "on";
-    set.forearm.visible = set.forearmRing.visible = set.forearmPanel.visible = showF;
-    if (showF) {
-      set.forearm.position.set(cx, cy, cz - size * 0.02);
-      set.forearm.rotation.set(0, 0, angZ);
-      set.forearm.scale.set(size * 0.468, L, size * 0.414);
-      set.forearmRing.position.set(wrist.x + vx * size * 0.18, wrist.y + vy * size * 0.18, cz);
-      set.forearmRing.rotation.set(0, 0, angZ);
-      set.forearmRing.scale.set(size * 0.504, size * 0.22, size * 0.45);
-      set.forearmPanel.position.set(cx, cy, cz + size * 0.42);
-      set.forearmPanel.rotation.set(0, 0, angZ);
-      set.forearmPanel.scale.set(size * 0.495, L * 0.72, size * 0.16);
-    }
+      if (assembling) { m.position.lerpVectors(pt.sp, pt.tp, e); m.quaternion.copy(pt.sq).slerp(pt.tq, e); }
+      else { m.position.lerpVectors(pt.tp, pt.sp, e); m.quaternion.copy(pt.tq).slerp(pt.sq, e); }
+    } else { m.position.copy(pt.tp); m.quaternion.copy(pt.tq); }
+    m.scale.copy(pt.ts);
   }
-  const c = palmCenter(lm);
-  const wz = wlm ? [0,5,9,13,17].reduce((a, i) => a + wlm[i].z, 0) / 5 : null;
-  const cp = toStage(c, wz, R);
+  // 5) 掌のリパルサーとビーム（掌が向いている方向に発射）
   set.repulsor.visible = set.ring.visible = armorMode === "on" || assembling;
   if (set.repulsor.visible) {
     const pulse = 1 + Math.sin(now / 180) * 0.10;
-    const rr = size * 0.17 * pulse;
-    set.repulsor.position.set(cp.x, cp.y, cp.z + size * 0.10);
-    set.repulsor.scale.set(rr, size * 0.05, rr);
-    set.ring.position.copy(set.repulsor.position);
-    set.ring.scale.setScalar(size * 0.24 * pulse);
-    set.light.position.set(cp.x, cp.y, cp.z + 160);
-    const blasting = performance.now() < blastUntil;
+    const rc = V.rc.copy(pm).addScaledVector(pn, w * 0.30);
+    const blasting = now < blastUntil;
+    const rr = blasting ? hl * 0.34 : hl * 0.17 * pulse;
+    set.repulsor.position.copy(rc);
+    set.repulsor.quaternion.setFromUnitVectors(Y_UP, pn);
+    set.repulsor.scale.set(rr, hl * (blasting ? 0.07 : 0.05), rr);
+    set.ring.position.copy(rc);
+    set.ring.quaternion.copy(set.repulsor.quaternion);
+    set.ring.scale.setScalar(hl * 0.24 * pulse);
+    set.light.position.copy(rc).addScaledVector(pn, 160);
     set.light.intensity = blasting ? 9 : armorMode === "on" ? 2.4 : 0.7;
-    if (blasting) set.repulsor.scale.set(size * 0.34, size * 0.07, size * 0.34);
     set.beam.visible = blasting;
     if (blasting) {
-      const bl = size * 5.5;
-      set.beam.position.set(cp.x, cp.y, cp.z + bl / 2 + size * 0.1);
-      set.beam.scale.set(size * 0.9, bl, size * 0.9);
+      const bl = hl * 5.5;
+      set.beam.position.copy(rc).addScaledVector(pn, bl / 2 + hl * 0.1);
+      set.beam.quaternion.copy(set.repulsor.quaternion);
+      set.beam.scale.set(hl * 0.9, bl, hl * 0.9);
       set.beam.material.opacity = 0.5 + Math.random() * 0.15;
     } else set.beam.material.opacity = 0;
   } else { set.light.intensity = 0; set.beam.visible = false; }
@@ -708,14 +854,20 @@ function loop() {
   requestAnimationFrame(loop);
   if (video.readyState < 2 || video.currentTime === lastTs) return;
   lastTs = video.currentTime;
-  const res = landmarker.detectForVideo(video, performance.now());
+  const tNow = performance.now();
+  const res = landmarker.detectForVideo(video, tNow);
+  updateSlots(res, tNow);
   const W = canvas.width, H = canvas.height;
   ctx.clearRect(0, 0, W, H);
 
   const gestures = [], counts = [], seen = new Set();
-  let waveDone = false;
+  let waveDone = false, primaryDone = false;
   const hands = [];
-  res.landmarks.forEach((lm, i) => {
+  slots.forEach((s, i) => {
+    if (!s.active) return;
+    const lm = s.lm;
+    hands.push({ lm, wlm: s.hasW ? s.wlm : null, slot: i, physRight: s.rScore > 0 });
+    if (!s.seen) return; // 一瞬見失った手は、アーマー表示だけ維持してジェスチャー判定はしない
     const col = COLORS[i % 2];
     ctx.strokeStyle = col; ctx.lineWidth = Math.max(2, W / 200);
     ctx.beginPath();
@@ -724,14 +876,13 @@ function loop() {
     ctx.fillStyle = "#fff";
     lm.forEach(p => { ctx.beginPath(); ctx.arc(p.x * W, p.y * H, W / 160, 0, 7); ctx.fill(); });
 
-    const g = classify(lm);
-    hands.push({ lm, wlm: res.worldLandmarks?.[i] ?? null });
-    if (i === 0) trackGuupa(g.count);
+    const g = s.g;
+    if (!primaryDone) { primaryDone = true; trackGuupa(g.count); }
     trackRepulsor(g, i);
-    trackWeb(lm, i);
-    if (drawMode && g.pinching) { lastPinchT = performance.now(); resetWave(); }
+    trackWeb(g, lm, i);
+    if (drawMode && s.pinching) { lastPinchT = performance.now(); resetWave(); }
     if (drawMode && g.count === 5 && !waveDone) { waveDone = true; trackWave(lm[0].x); }
-    const hand = res.handednesses?.[i]?.[0]?.categoryName ?? "";
+    const hand = s.rScore > 0 ? "Left" : "Right";
     // カメラは鏡像なので左右を入れ替えて表示
     const side = facing === "user" ? (hand === "Left" ? "右手" : "左手") : (hand === "Left" ? "左手" : "右手");
     gestures.push(`${side}: ${g.name}`);
@@ -740,26 +891,26 @@ function loop() {
     if (drawMode) {
       const tip = { x: (lm[4].x + lm[8].x) / 2 * W, y: (lm[4].y + lm[8].y) / 2 * H };
       seen.add(i);
-      if (g.pinching) {
+      if (s.pinching) {
         const p = lastPt[i];
         dctx.strokeStyle = col; dctx.lineWidth = W / 90; dctx.lineCap = "round";
         if (p) { dctx.beginPath(); dctx.moveTo(p.x, p.y); dctx.lineTo(tip.x, tip.y); dctx.stroke(); }
         lastPt[i] = tip;
       } else lastPt[i] = null;
-      ctx.fillStyle = g.pinching ? "#facc15" : "rgba(255,255,255,.6)";
+      ctx.fillStyle = s.pinching ? "#facc15" : "rgba(255,255,255,.6)";
       ctx.beginPath(); ctx.arc(tip.x, tip.y, W / 60, 0, 7); ctx.fill();
     }
   });
   Object.keys(lastPt).forEach(k => { if (!seen.has(+k)) lastPt[k] = null; });
-  const bothOpen = hands.length === 2 && counts.length === 2 && counts.every(c => c === 5);
+  const bothOpen = counts.length === 2 && counts.every(c => c === 5);
   if (bothOpen) { if (!bothOpenSince) bothOpenSince = performance.now(); }
   else bothOpenSince = 0;
   if (armorMode !== "off" && hands.length) {
     if (tReady && use3D && tSets.length) {
       tGroup.visible = true;
       let allDone = true;
-      hands.forEach((h, i) => { if (!updateArmor3D(h.lm, h.wlm, tSets[i], rep[i].blastUntil)) allDone = false; });
-      for (let i = hands.length; i < tSets.length; i++) hideSet(tSets[i]);
+      hands.forEach(h => { if (!updateArmor3D(h, tSets[h.slot], rep[h.slot].blastUntil)) allDone = false; });
+      tSets.forEach((st, i) => { if (!hands.some(h => h.slot === i)) hideSet(st); });
       if ((armorMode === "assembling" || armorMode === "releasing") && allDone) {
         armorMode = armorMode === "assembling" ? "on" : "off";
         if (armorMode === "off") tSets.forEach(hideSet);
@@ -771,8 +922,8 @@ function loop() {
   } else if (tReady && use3D && armorMode !== "off") {
     tGroup.visible = false; tSets.forEach(hideSet); tRenderer.render(tScene, tCamera);
   }
-  hands.forEach((h, i) => drawBlast2D(h.lm, i));
-  hands.forEach((h, i) => drawMagic(h.lm, i));
+  hands.forEach(h => drawBlast2D(h.lm, h.slot));
+  hands.forEach(h => drawMagic(h.lm, h.slot));
   drawWebs();
 
   const gEl = $("gesture"), cEl = $("count");
@@ -787,7 +938,7 @@ function loop() {
     const now2 = performance.now();
     const lines = [];
     rep.forEach((st, i) => {
-      if (i >= hands.length && now2 >= st.blastUntil && !st.armed && !st.since) return;
+      if (!slots[i].active && now2 >= st.blastUntil && !st.armed && !st.since) return;
       const tag = hands.length > 1 ? `手${i + 1}: ` : "";
       if (now2 < st.blastUntil) lines.push(`${tag}💥 発射中… <b>${((st.blastUntil-now2)/1000).toFixed(1)}</b>秒`);
       else if (st.armed) lines.push(`${tag}⚡ 充電完了！パーで発射`);
